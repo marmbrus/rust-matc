@@ -298,11 +298,30 @@ impl DeviceManager {
         name: &str,
         network_creds: crate::commission::NetworkCreds,
     ) -> Result<controller::Connection> {
+        self.commission_ble_with_code_located(pairing_code, node_id, name, network_creds, None)
+            .await
+            .map(|c| c.connection)
+    }
+
+    /// [`Self::commission_ble_with_code`], also finding the device on its network through
+    /// `locator` (see [`controller::NetworkLocator`]). The device is saved with the address it
+    /// completed at, which the result also gives.
+    ///
+    /// Requires the `ble` Cargo feature.
+    #[cfg(feature = "ble")]
+    pub async fn commission_ble_with_code_located(
+        &self,
+        pairing_code: &str,
+        node_id: u64,
+        name: &str,
+        network_creds: crate::commission::NetworkCreds,
+        locator: Option<controller::NetworkLocator>,
+    ) -> Result<controller::Commissioned> {
         let info = decode_pairing_code(pairing_code)?;
 
-        let connection = self
+        let commissioned = self
             .controller
-            .commission_ble(
+            .commission_ble_located(
                 info.discriminator,
                 info.is_short_discriminator,
                 info.passcode,
@@ -310,11 +329,12 @@ impl DeviceManager {
                 self.config.controller_id,
                 network_creds,
                 &self.mdns,
+                locator,
             )
             .await?;
 
-        self.add_ble_commissioned(node_id, name)?;
-        Ok(connection)
+        self.add_ble_commissioned(node_id, name, &commissioned.address)?;
+        Ok(commissioned)
     }
 
     /// Commission a device over a BLE link the caller already has, such as a phone relaying it
@@ -331,29 +351,50 @@ impl DeviceManager {
         name: &str,
         network_creds: crate::commission::NetworkCreds,
     ) -> Result<controller::Connection> {
+        self.commission_ble_peripheral_with_code_located(peripheral, pairing_code, node_id, name, network_creds, None)
+            .await
+            .map(|c| c.connection)
+    }
+
+    /// [`Self::commission_ble_peripheral_with_code`], also finding the device on its network
+    /// through `locator` (see [`controller::NetworkLocator`]). The device is saved with the address
+    /// it completed at, which the result also gives.
+    ///
+    /// Requires the `ble` Cargo feature.
+    #[cfg(feature = "ble")]
+    pub async fn commission_ble_peripheral_with_code_located(
+        &self,
+        peripheral: crate::btp::BlePeripheral,
+        pairing_code: &str,
+        node_id: u64,
+        name: &str,
+        network_creds: crate::commission::NetworkCreds,
+        locator: Option<controller::NetworkLocator>,
+    ) -> Result<controller::Commissioned> {
         let info = decode_pairing_code(pairing_code)?;
 
-        let connection = self
+        let commissioned = self
             .controller
-            .commission_ble_peripheral(
+            .commission_ble_peripheral_located(
                 peripheral,
                 info.passcode,
                 node_id,
                 self.config.controller_id,
                 network_creds,
                 &self.mdns,
+                locator,
             )
             .await?;
 
-        self.add_ble_commissioned(node_id, name)?;
-        Ok(connection)
+        self.add_ble_commissioned(node_id, name, &commissioned.address)?;
+        Ok(commissioned)
     }
 
     #[cfg(feature = "ble")]
-    fn add_ble_commissioned(&self, node_id: u64, name: &str) -> Result<()> {
+    fn add_ble_commissioned(&self, node_id: u64, name: &str, address: &str) -> Result<()> {
         let device = crate::devman::Device {
             node_id,
-            address: String::new(), // will be filled on first connect
+            address: address.to_owned(),
             name: name.to_owned(),
         };
         self.registry

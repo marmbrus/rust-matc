@@ -27,6 +27,11 @@ const CMD_NETWORK_ADD_OR_UPDATE_THREAD: u32 = 3;
 #[cfg(feature = "ble")]
 const CMD_NETWORK_CONNECT: u32 = 6;
 
+#[cfg(feature = "ble")]
+const CLUSTER_GENERAL_DIAGNOSTICS: u32 = 0x33;
+#[cfg(feature = "ble")]
+const ATTR_GENERAL_DIAGNOSTICS_NETWORK_INTERFACES: u32 = 0x0000;
+
 /// Credentials for the network the device should join after commissioning.
 #[derive(Clone)]
 pub enum NetworkCreds {
@@ -573,6 +578,65 @@ async fn read_commissioning_info(retrctx: &mut retransmit::RetrContext<'_>, exch
 }
 
 
+/// The hardware (MAC) addresses in a ReportData of General Diagnostics' NetworkInterfaces: each
+/// NetworkInterface struct's HardwareAddress (tag 4, six or eight bytes). A list the device split
+/// over several AttributeReportIBs (the whole list, then items appended one by one) is read whole.
+#[cfg(feature = "ble")]
+fn hardware_addresses(report: &tlv::TlvItem) -> Vec<Vec<u8>> {
+    fn from_interface(item: &tlv::TlvItem, out: &mut Vec<Vec<u8>>) {
+        if let Some(address) = item.get_octet_string(&[4]) {
+            if matches!(address.len(), 6 | 8) && address.iter().any(|b| *b != 0) && !out.iter().any(|a| a == address) {
+                out.push(address.to_vec());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let Some(tlv::TlvItemValue::List(reports)) = report.get(&[1]) else {
+        return out;
+    };
+    for attribute_report in reports {
+        // AttributeReportIB: AttributeData (1) holds Data (2).
+        let Some(data) = attribute_report.get(&[1, 2]) else {
+            continue;
+        };
+        let tlv::TlvItemValue::List(items) = data else {
+            continue;
+        };
+        if items.iter().any(|i| i.tag == 4 && matches!(i.value, tlv::TlvItemValue::OctetString(_))) {
+            // One struct, appended to a list sent in parts.
+            from_interface(&tlv::TlvItem { tag: 2, value: data.clone() }, &mut out);
+        } else {
+            for interface in items {
+                from_interface(interface, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Reads the device's hardware addresses over the commissioning channel, so the caller can find it
+/// on its network by them (see [`crate::controller::NetworkLocator`]). Empty when it doesn't say.
+#[cfg(feature = "ble")]
+async fn read_hardware_addresses(retrctx: &mut retransmit::RetrContext<'_>, exchange_id: u16) -> Vec<Vec<u8>> {
+    match read_attribute(retrctx, CLUSTER_GENERAL_DIAGNOSTICS, ATTR_GENERAL_DIAGNOSTICS_NETWORK_INTERFACES, exchange_id).await {
+        Ok(resp) => hardware_addresses(&resp.tlv),
+        Err(e) => {
+            log::debug!("reading NetworkInterfaces failed: {:?}", e);
+            Vec::new()
+        }
+    }
+}
+
+/// What the Bluetooth step leaves for finishing on the network.
+#[cfg(feature = "ble")]
+pub(crate) struct BlePhaseOutcome {
+    /// The device's hardware (MAC) addresses, as it reported them; empty when it didn't.
+    pub hardware_addresses: Vec<Vec<u8>>,
+    /// When the fail-safe armed for the network step runs out, and with it the device's patience:
+    /// it forgets the network and the fabric if commissioning hasn't completed by then.
+    pub deadline: tokio::time::Instant,
+}
+
 #[cfg(feature = "ble")]
 async fn add_or_update_wifi(
     retrctx: &mut retransmit::RetrContext<'_>,
@@ -718,7 +782,7 @@ pub(crate) async fn commission_ble_phase(
     node_id: u64,
     controller_id: u64,
     network_creds: &NetworkCreds,
-) -> Result<()> {
+) -> Result<BlePhaseOutcome> {
     let mut retrctx = retransmit::RetrContext::new(ble_connection, pase_session);
     let base: u16 = rand::random();
     let e_arm      = base;
@@ -732,16 +796,23 @@ pub(crate) async fn commission_ble_phase(
     let e_net2     = base.wrapping_add(9);
     let e_arm2     = base.wrapping_add(10);
     let e_info     = base.wrapping_add(11); // five reads: 11..=15
+    let e_hw       = base.wrapping_add(16);
 
     arm_failsafe(&mut retrctx, 60, e_arm).await.context("ArmFailSafe")?;
     log::debug!("Failsafe armed for 60 seconds");
+    let mut deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 
     let info = read_commissioning_info(&mut retrctx, e_info).await;
     log::info!("Commissionee: {:?}", info);
     // Chosen before the device is given anything, so one that can't join is left as it was.
     let network_creds = credentials_for(network_creds, info.network_interface)?;
+    let hardware_addresses = read_hardware_addresses(&mut retrctx, e_hw).await;
     if let Some(interface) = NetworkInterface::of(&network_creds) {
-        log::info!("Giving the device {} credentials", interface.name());
+        log::info!(
+            "Giving the device {} credentials (hardware addresses: {})",
+            interface.name(),
+            if hardware_addresses.is_empty() { "none given".to_owned() } else { hardware_addresses.iter().map(hex::encode).collect::<Vec<_>>().join(", ") }
+        );
     }
     // matc paired devices without this before; one that turns it down still gets commissioned.
     match set_regulatory_config(&mut retrctx, info.regulatory_location(), e_reg).await {
@@ -762,7 +833,7 @@ pub(crate) async fn commission_ble_phase(
     match &network_creds {
         NetworkCreds::WiFi { ssid, creds } => {
             let net_id = add_or_update_wifi(&mut retrctx, ssid, creds, e_net1).await?;
-            rearm_for_network(&mut retrctx, &info, e_arm2).await?;
+            deadline = rearm_for_network(&mut retrctx, &info, e_arm2).await?;
             connect_network(&mut retrctx, &net_id, e_net2, info.connect_response_wait()).await?;
             log::debug!("WiFi network connected");
             // Give the device time to join the network before the caller probes mDNS.
@@ -770,7 +841,7 @@ pub(crate) async fn commission_ble_phase(
         }
         NetworkCreds::Thread { dataset } => {
             let net_id = add_or_update_thread(&mut retrctx, dataset, e_net1).await?;
-            rearm_for_network(&mut retrctx, &info, e_arm2).await?;
+            deadline = rearm_for_network(&mut retrctx, &info, e_arm2).await?;
             connect_network(&mut retrctx, &net_id, e_net2, info.connect_response_wait()).await?;
             log::debug!("Thread network connected");
             //tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -779,17 +850,22 @@ pub(crate) async fn commission_ble_phase(
         NetworkCreds::AlreadyOnNetwork | NetworkCreds::Any(_) => {}
     }
 
-    Ok(())
+    Ok(BlePhaseOutcome { hardware_addresses, deadline })
 }
 
 /// Re-arms the fail-safe so it outlasts joining the network and finishing over IP; the first 60
 /// seconds can run out before a slow device has joined.
 #[cfg(feature = "ble")]
-async fn rearm_for_network(retrctx: &mut retransmit::RetrContext<'_>, info: &CommissioningInfo, exchange_id: u16) -> Result<()> {
+async fn rearm_for_network(
+    retrctx: &mut retransmit::RetrContext<'_>,
+    info: &CommissioningInfo,
+    exchange_id: u16,
+) -> Result<tokio::time::Instant> {
     let secs = info.network_failsafe_secs();
+    let armed_at = tokio::time::Instant::now();
     arm_failsafe(retrctx, secs, exchange_id).await.context("re-arming the fail-safe for the network step")?;
     log::debug!("Failsafe re-armed for {} seconds", secs);
-    Ok(())
+    Ok(armed_at + std::time::Duration::from_secs(u64::from(secs)))
 }
 
 #[cfg(feature = "ble")]
@@ -878,6 +954,83 @@ mod network_step_tests {
         assert_eq!(kind(credentials_for(&thread, Some(NetworkInterface::Thread))), Ok(Some(NetworkInterface::Thread)));
         assert_eq!(kind(credentials_for(&wifi, None)), Ok(Some(NetworkInterface::WiFi)));
         assert!(matches!(credentials_for(&NetworkCreds::AlreadyOnNetwork, Some(NetworkInterface::WiFi)), Ok(NetworkCreds::AlreadyOnNetwork)));
+    }
+
+    /// One NetworkInterface struct: name, IsOperational, the reachability flags, HardwareAddress,
+    /// IPv4 and IPv6 address lists and Type, as General Diagnostics lists them.
+    fn network_interface(b: &mut tlv::TlvBuffer, tag: Option<u8>, name: &str, mac: &[u8]) {
+        match tag {
+            Some(tag) => b.write_struct(tag).unwrap(),
+            None => b.write_anon_struct().unwrap(),
+        }
+        b.write_string(0, name).unwrap();
+        b.write_bool(1, true).unwrap();
+        b.write_bool(2, false).unwrap();
+        b.write_bool(3, false).unwrap();
+        b.write_octetstring(4, mac).unwrap();
+        b.write_array(5).unwrap();
+        b.write_struct_end().unwrap();
+        b.write_array(6).unwrap();
+        b.write_struct_end().unwrap();
+        b.write_uint8(7, 1).unwrap(); // Wi-Fi
+        b.write_struct_end().unwrap();
+    }
+
+    /// A ReportData of NetworkInterfaces: one AttributeReportIB per entry of `reports`, each
+    /// holding the whole list (`Ok`) or one appended item (`Err`), as a device splits a long list.
+    fn network_interfaces_report(reports: &[Result<Vec<(&str, Vec<u8>)>, (&str, Vec<u8>)>]) -> tlv::TlvItem {
+        let mut b = tlv::TlvBuffer::new();
+        b.write_anon_struct().unwrap();
+        b.write_array(1).unwrap();
+        for report in reports {
+            b.write_anon_struct().unwrap();
+            b.write_struct(1).unwrap(); // AttributeDataIB
+            b.write_uint32(0, 7).unwrap(); // DataVersion
+            b.write_list(1).unwrap(); // AttributePathIB
+            b.write_uint16(2, 0).unwrap();
+            b.write_uint32(3, CLUSTER_GENERAL_DIAGNOSTICS).unwrap();
+            b.write_uint32(4, ATTR_GENERAL_DIAGNOSTICS_NETWORK_INTERFACES).unwrap();
+            b.write_struct_end().unwrap();
+            match report {
+                Ok(interfaces) => {
+                    b.write_array(2).unwrap();
+                    for (name, mac) in interfaces {
+                        network_interface(&mut b, None, name, mac);
+                    }
+                    b.write_struct_end().unwrap();
+                }
+                Err((name, mac)) => network_interface(&mut b, Some(2), name, mac),
+            }
+            b.write_struct_end().unwrap();
+            b.write_struct_end().unwrap();
+        }
+        b.write_struct_end().unwrap();
+        b.write_bool(4, true).unwrap();
+        b.write_struct_end().unwrap();
+        tlv::decode_tlv(&b.data).unwrap()
+    }
+
+    #[test]
+    fn test_hardware_addresses() {
+        let sta = vec![0x58, 0xe6, 0xc5, 0x91, 0x41, 0xf8];
+        let ap = vec![0x58, 0xe6, 0xc5, 0x91, 0x41, 0xf9];
+        // An ESP32 lists its station and access point interfaces.
+        let both = network_interfaces_report(&[Ok(vec![("WIFI_STA_DEF", sta.clone()), ("WIFI_AP_DEF", ap.clone())])]);
+        assert_eq!(hardware_addresses(&both), vec![sta.clone(), ap.clone()]);
+        // A list sent in parts: empty, then each item appended.
+        let parts = network_interfaces_report(&[Ok(vec![]), Err(("WIFI_STA_DEF", sta.clone())), Err(("WIFI_AP_DEF", ap.clone()))]);
+        assert_eq!(hardware_addresses(&parts), vec![sta.clone(), ap.clone()]);
+        // A Thread device's EUI-64, kept; an empty or all-zero address, and repeats, dropped.
+        let eui64 = vec![0x8a, 0x31, 0xa8, 0x42, 0xdc, 0xb0, 0x3b, 0x09];
+        let odd = network_interfaces_report(&[Ok(vec![
+            ("r0", eui64.clone()),
+            ("none", vec![]),
+            ("zero", vec![0; 6]),
+            ("again", eui64.clone()),
+        ])]);
+        assert_eq!(hardware_addresses(&odd), vec![eui64]);
+        // No report at all.
+        assert!(hardware_addresses(&tlv::decode_tlv(&[0x15, 0x18]).unwrap()).is_empty());
     }
 
     /// An InvokeResponse with `fields_status` in the command's response fields, or else
