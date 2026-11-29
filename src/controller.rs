@@ -283,7 +283,7 @@ impl Controller {
     /// 4. Sends ArmFailSafe + SetRegulatoryConfig.
     /// 5. Optionally provisions network credentials (Wi-Fi / Thread).
     /// 6. Drops the BLE connection.
-    /// 7. Discovers the device on the IP network via mDNS.
+    /// 7. Finds the device on the IP network via mDNS (or a [`NetworkLocator`]), within its fail-safe.
     /// 8. Establishes CASE + sends CommissioningComplete over UDP.
     /// 9. Returns an authenticated [`Connection`] ready for commands.
     ///
@@ -299,12 +299,34 @@ impl Controller {
         network_creds: commission::NetworkCreds,
         mdns: &std::sync::Arc<crate::mdns2::MdnsService>,
     ) -> Result<Connection> {
+        self.commission_ble_located(discriminator, short_discriminator, pin, node_id, controller_id, network_creds, mdns, None)
+            .await
+            .map(|c| c.connection)
+    }
+
+    /// [`Self::commission_ble`], also finding the device on its network through `locator` (see
+    /// [`NetworkLocator`]), and saying which address it finished at.
+    ///
+    /// Requires the `ble` Cargo feature.
+    #[cfg(feature = "ble")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commission_ble_located(
+        &self,
+        discriminator: u16,
+        short_discriminator: bool,
+        pin: u32,
+        node_id: u64,
+        controller_id: u64,
+        network_creds: commission::NetworkCreds,
+        mdns: &std::sync::Arc<crate::mdns2::MdnsService>,
+        locator: Option<NetworkLocator>,
+    ) -> Result<Commissioned> {
         // 1. BLE scan + GATT connect
         let peripheral = crate::ble::find_by_discriminator(discriminator, short_discriminator, std::time::Duration::from_secs(30))
             .await
             .context("BLE scan")?;
         log::debug!("BLE device found: z2");
-        self.commission_ble_peripheral(peripheral, pin, node_id, controller_id, network_creds, mdns)
+        self.commission_ble_peripheral_located(peripheral, pin, node_id, controller_id, network_creds, mdns, locator)
             .await
     }
 
@@ -324,6 +346,27 @@ impl Controller {
         network_creds: commission::NetworkCreds,
         mdns: &std::sync::Arc<crate::mdns2::MdnsService>,
     ) -> Result<Connection> {
+        self.commission_ble_peripheral_located(peripheral, pin, node_id, controller_id, network_creds, mdns, None)
+            .await
+            .map(|c| c.connection)
+    }
+
+    /// [`Self::commission_ble_peripheral`], also finding the device on its network through
+    /// `locator` (see [`NetworkLocator`]), and saying which address it finished at.
+    ///
+    /// Requires the `ble` Cargo feature.
+    #[cfg(feature = "ble")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commission_ble_peripheral_located(
+        &self,
+        peripheral: crate::btp::BlePeripheral,
+        pin: u32,
+        node_id: u64,
+        controller_id: u64,
+        network_creds: commission::NetworkCreds,
+        mdns: &std::sync::Arc<crate::mdns2::MdnsService>,
+        locator: Option<NetworkLocator>,
+    ) -> Result<Commissioned> {
         use crate::btp::BtpConnection;
 
         // 1. BTP handshake
@@ -333,7 +376,7 @@ impl Controller {
         let mut pase_session = auth_spake(btp_conn.as_ref(), pin).await.context("PASE over BLE")?;
 
         // 3. BLE-side commissioning phase
-        commission::commission_ble_phase(
+        let outcome = commission::commission_ble_phase(
             btp_conn.as_ref(),
             &mut pase_session,
             &self.fabric,
@@ -349,36 +392,77 @@ impl Controller {
         // 4. Drop BTP (BLE connection closes when btp_conn is dropped)
         drop(btp_conn);
 
-        // 5 + 6. Rediscover via operational mDNS and commission over UDP
-        for attempt in 0..5 {
-            let addresses = match self.discover_operational_addresses(node_id, mdns).await {
-                Ok(a) => a,
-                Err(e) => {
-                    log::debug!("mDNS discovery failed (attempt {}/{}): {:?}", attempt + 1, 5, e);
-                    continue;
+        // 5 + 6. Find the device on its network and complete commissioning over UDP
+        let addresses = locator.map(|l| {
+            let _ = l.hardware_addresses.send(outcome.hardware_addresses.clone());
+            l.addresses
+        });
+        self.complete_on_network(node_id, controller_id, mdns, addresses, outcome.deadline).await
+    }
+
+    /// Finds the device on its network, by its operational mDNS and from `addresses` (a
+    /// [`NetworkLocator`]'s), whichever comes first, and completes commissioning at each address
+    /// found until one works or the device's fail-safe runs out at `deadline`.
+    #[cfg(feature = "ble")]
+    async fn complete_on_network(
+        &self,
+        node_id: u64,
+        controller_id: u64,
+        mdns: &std::sync::Arc<crate::mdns2::MdnsService>,
+        mut addresses: Option<tokio::sync::mpsc::Receiver<String>>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Commissioned> {
+        let located = addresses.is_some();
+        let mut last_error: Option<anyhow::Error> = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let found = tokio::select! {
+                result = self.discover_operational_addresses(node_id, mdns, remaining) => match result {
+                    Ok(found) => found,
+                    Err(e) => {
+                        log::debug!("mDNS discovery failed: {:?}", e);
+                        continue;
+                    }
+                },
+                address = next_address(&mut addresses) => {
+                    log::info!("Device located at {}", address);
+                    vec![address]
                 }
             };
-            for address in &addresses {
-                log::debug!("Trying to commission over UDP at {}... (attempt {}/{})", address, attempt + 1, 5);
+            for address in found {
+                log::info!("Completing commissioning at {}", address);
                 let udp_conn = self.transport.create_connection(&address).await;
-                let ses = commission::commissioning_complete_udp(
-                    udp_conn.as_ref(),
-                    self.certmanager.as_ref(),
-                    node_id,
-                    controller_id,
-                    &self.fabric,
+                let completed = tokio::time::timeout_at(
+                    deadline,
+                    commission::commissioning_complete_udp(udp_conn.as_ref(), self.certmanager.as_ref(), node_id, controller_id, &self.fabric),
                 )
                 .await;
-                if let Ok(ses) = ses {
-                    return Ok(Connection {
-                        active: ActiveConnection::new(udp_conn, ses),
-                    });
-                } else {
-                    log::debug!("Failed to commission over UDP at {}: {:?}", address, ses.err());
+                match completed {
+                    Ok(Ok(ses)) => {
+                        return Ok(Commissioned { connection: Connection { active: ActiveConnection::new(udp_conn, ses) }, address });
+                    }
+                    Ok(Err(e)) => {
+                        log::info!("Completing commissioning at {} failed: {:#}", address, e);
+                        last_error = Some(e.context(format!("completing commissioning at {}", address)));
+                    }
+                    Err(_) => {
+                        last_error = Some(anyhow::anyhow!("completing commissioning at {} outlasted the device's fail-safe", address));
+                        break;
+                    }
                 }
             }
+            // A device found again at the same address that just failed shouldn't spin.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
-        Err(anyhow::anyhow!("failed to commission device over UDP at any discovered address"))
+        Err(last_error.unwrap_or_else(|| {
+            anyhow::anyhow!(
+                "the device wasn't found on its network before its fail-safe ran out: no operational mDNS answer{}",
+                if located { ", nor an address from the locator" } else { "" }
+            )
+        }))
     }
 
     #[cfg(feature = "ble")]
@@ -386,6 +470,7 @@ impl Controller {
         &self,
         node_id: u64,
         mdns: &std::sync::Arc<crate::mdns2::MdnsService>,
+        timeout: std::time::Duration,
     ) -> Result<Vec<String>> {
         use crate::discover;
 
@@ -400,7 +485,7 @@ impl Controller {
             mdns,
             "_matter._tcp.local",
             "_matter._tcp.local.",
-            std::time::Duration::from_secs(120),
+            timeout,
             move |target, _| target == expected_target,
         ).await.context(format!("operational mDNS timeout for {}", instance))?;
         log::debug!("Operational mDNS discovered device: {:?}", info);
@@ -412,6 +497,38 @@ impl Controller {
         log::info!("Device discovered at {}", addresses.join(", "));
         Ok(addresses)
     }
+}
+
+/// Another way than its operational mDNS to find a device on the network it's been given, for a
+/// network whose mDNS doesn't reach this controller. Once the device has its network, matc sends
+/// the hardware (MAC) addresses it reported over Bluetooth (empty when it didn't) to
+/// `hardware_addresses`, and from then on tries each address ("ip:port") that arrives on
+/// `addresses`, alongside those mDNS finds, until commissioning completes or the device's
+/// fail-safe runs out. A wrong address only costs an attempt: completing commissioning there
+/// authenticates the device.
+#[cfg(feature = "ble")]
+pub struct NetworkLocator {
+    pub hardware_addresses: tokio::sync::oneshot::Sender<Vec<Vec<u8>>>,
+    pub addresses: tokio::sync::mpsc::Receiver<String>,
+}
+
+/// A device commissioned over Bluetooth, and the address on its network it completed at.
+#[cfg(feature = "ble")]
+pub struct Commissioned {
+    pub connection: Connection,
+    pub address: String,
+}
+
+/// The next address from a locator; never, once there's none or it has stopped.
+#[cfg(feature = "ble")]
+async fn next_address(addresses: &mut Option<tokio::sync::mpsc::Receiver<String>>) -> String {
+    if let Some(rx) = addresses {
+        if let Some(address) = rx.recv().await {
+            return address;
+        }
+        *addresses = None;
+    }
+    std::future::pending().await
 }
 
 /// Authenticated virtual connection can be used to send commands to device.
