@@ -630,8 +630,6 @@ async fn read_hardware_addresses(retrctx: &mut retransmit::RetrContext<'_>, exch
 /// What the Bluetooth step leaves for finishing on the network.
 #[cfg(feature = "ble")]
 pub(crate) struct BlePhaseOutcome {
-    /// The device's hardware (MAC) addresses, as it reported them; empty when it didn't.
-    pub hardware_addresses: Vec<Vec<u8>>,
     /// When the fail-safe armed for the network step runs out, and with it the device's patience:
     /// it forgets the network and the fabric if commissioning hasn't completed by then.
     pub deadline: tokio::time::Instant,
@@ -774,6 +772,7 @@ async fn connect_network(
 }
 
 #[cfg(feature = "ble")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn commission_ble_phase(
     ble_connection: &dyn ConnectionTrait,
     pase_session: &mut session::Session,
@@ -782,6 +781,7 @@ pub(crate) async fn commission_ble_phase(
     node_id: u64,
     controller_id: u64,
     network_creds: &NetworkCreds,
+    hardware_tx: Option<tokio::sync::oneshot::Sender<Vec<Vec<u8>>>>,
 ) -> Result<BlePhaseOutcome> {
     let mut retrctx = retransmit::RetrContext::new(ble_connection, pase_session);
     let base: u16 = rand::random();
@@ -807,6 +807,11 @@ pub(crate) async fn commission_ble_phase(
     // Chosen before the device is given anything, so one that can't join is left as it was.
     let network_creds = credentials_for(network_creds, info.network_interface)?;
     let hardware_addresses = read_hardware_addresses(&mut retrctx, e_hw).await;
+    // Sent before the device is given its network, so whoever looks for it there can tell the
+    // clients already there from the device joining.
+    if let Some(tx) = hardware_tx {
+        let _ = tx.send(hardware_addresses.clone());
+    }
     if let Some(interface) = NetworkInterface::of(&network_creds) {
         log::info!(
             "Giving the device {} credentials (hardware addresses: {})",
@@ -850,7 +855,7 @@ pub(crate) async fn commission_ble_phase(
         NetworkCreds::AlreadyOnNetwork | NetworkCreds::Any(_) => {}
     }
 
-    Ok(BlePhaseOutcome { hardware_addresses, deadline })
+    Ok(BlePhaseOutcome { deadline })
 }
 
 /// Re-arms the fail-safe so it outlasts joining the network and finishing over IP; the first 60
@@ -976,9 +981,12 @@ mod network_step_tests {
         b.write_struct_end().unwrap();
     }
 
+    /// An interface's name and hardware address.
+    type Interface<'a> = (&'a str, Vec<u8>);
+
     /// A ReportData of NetworkInterfaces: one AttributeReportIB per entry of `reports`, each
     /// holding the whole list (`Ok`) or one appended item (`Err`), as a device splits a long list.
-    fn network_interfaces_report(reports: &[Result<Vec<(&str, Vec<u8>)>, (&str, Vec<u8>)>]) -> tlv::TlvItem {
+    fn network_interfaces_report(reports: &[Result<Vec<Interface>, Interface>]) -> tlv::TlvItem {
         let mut b = tlv::TlvBuffer::new();
         b.write_anon_struct().unwrap();
         b.write_array(1).unwrap();

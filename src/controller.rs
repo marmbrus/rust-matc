@@ -289,6 +289,7 @@ impl Controller {
     ///
     /// Requires the `ble` Cargo feature.
     #[cfg(feature = "ble")]
+    #[allow(clippy::too_many_arguments)]
     pub async fn commission_ble(
         &self,
         discriminator: u16,
@@ -375,6 +376,11 @@ impl Controller {
         // 2. PASE
         let mut pase_session = auth_spake(btp_conn.as_ref(), pin).await.context("PASE over BLE")?;
 
+        let (hardware_tx, addresses) = match locator {
+            Some(l) => (Some(l.hardware_addresses), Some(l.addresses)),
+            None => (None, None),
+        };
+
         // 3. BLE-side commissioning phase
         let outcome = commission::commission_ble_phase(
             btp_conn.as_ref(),
@@ -384,6 +390,7 @@ impl Controller {
             node_id,
             controller_id,
             &network_creds,
+            hardware_tx,
         )
         .await
         .context("BLE commissioning phase")?;
@@ -393,16 +400,14 @@ impl Controller {
         drop(btp_conn);
 
         // 5 + 6. Find the device on its network and complete commissioning over UDP
-        let addresses = locator.map(|l| {
-            let _ = l.hardware_addresses.send(outcome.hardware_addresses.clone());
-            l.addresses
-        });
         self.complete_on_network(node_id, controller_id, mdns, addresses, outcome.deadline).await
     }
 
     /// Finds the device on its network, by its operational mDNS and from `addresses` (a
     /// [`NetworkLocator`]'s), whichever comes first, and completes commissioning at each address
-    /// found until one works or the device's fail-safe runs out at `deadline`.
+    /// found until one works or the device's fail-safe runs out at `deadline`. The locator's
+    /// addresses are tried again every [`LOCATED_RETRY`] while nothing new comes, since each is
+    /// sent once and a device can be on the network a moment before it answers there.
     #[cfg(feature = "ble")]
     async fn complete_on_network(
         &self,
@@ -412,7 +417,8 @@ impl Controller {
         mut addresses: Option<tokio::sync::mpsc::Receiver<String>>,
         deadline: tokio::time::Instant,
     ) -> Result<Commissioned> {
-        let located = addresses.is_some();
+        let has_locator = addresses.is_some();
+        let mut located: Vec<String> = Vec::new();
         let mut last_error: Option<anyhow::Error> = None;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -424,13 +430,17 @@ impl Controller {
                     Ok(found) => found,
                     Err(e) => {
                         log::debug!("mDNS discovery failed: {:?}", e);
-                        continue;
+                        Vec::new()
                     }
                 },
                 address = next_address(&mut addresses) => {
                     log::info!("Device located at {}", address);
+                    if !located.contains(&address) {
+                        located.push(address.clone());
+                    }
                     vec![address]
                 }
+                _ = tokio::time::sleep(LOCATED_RETRY), if !located.is_empty() => located.clone(),
             };
             for address in found {
                 log::info!("Completing commissioning at {}", address);
@@ -460,7 +470,7 @@ impl Controller {
         Err(last_error.unwrap_or_else(|| {
             anyhow::anyhow!(
                 "the device wasn't found on its network before its fail-safe ran out: no operational mDNS answer{}",
-                if located { ", nor an address from the locator" } else { "" }
+                if has_locator { ", nor an address from the locator" } else { "" }
             )
         }))
     }
@@ -499,13 +509,13 @@ impl Controller {
     }
 }
 
-/// Another way than its operational mDNS to find a device on the network it's been given, for a
-/// network whose mDNS doesn't reach this controller. Once the device has its network, matc sends
+/// Another way than its operational mDNS to find a device on the network it's given, for a network
+/// whose mDNS doesn't reach this controller. Just before giving the device its network, matc sends
 /// the hardware (MAC) addresses it reported over Bluetooth (empty when it didn't) to
-/// `hardware_addresses`, and from then on tries each address ("ip:port") that arrives on
-/// `addresses`, alongside those mDNS finds, until commissioning completes or the device's
-/// fail-safe runs out. A wrong address only costs an attempt: completing commissioning there
-/// authenticates the device.
+/// `hardware_addresses`. From then on it tries each address ("ip:port") that arrives on
+/// `addresses`, again every few seconds, alongside those mDNS finds, until commissioning completes
+/// or the device's fail-safe runs out. A wrong address only costs an attempt: completing
+/// commissioning there authenticates the device.
 #[cfg(feature = "ble")]
 pub struct NetworkLocator {
     pub hardware_addresses: tokio::sync::oneshot::Sender<Vec<Vec<u8>>>,
@@ -518,6 +528,10 @@ pub struct Commissioned {
     pub connection: Connection,
     pub address: String,
 }
+
+/// How often a locator's addresses are tried again while nothing new comes.
+#[cfg(feature = "ble")]
+const LOCATED_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The next address from a locator; never, once there's none or it has stopped.
 #[cfg(feature = "ble")]
