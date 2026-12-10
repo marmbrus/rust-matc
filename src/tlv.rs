@@ -414,6 +414,22 @@ fn read_tag(tagctrl: u8, cursor: &mut Cursor<&[u8]>) -> Result<u8> {
     }
 }
 
+/// Reads a string's `size` bytes, refusing a length longer than what is left before allocating,
+/// so that a corrupt length (bytes that were never TLV, such as a message still encrypted) is an
+/// error rather than an allocation that aborts the process.
+fn read_bytes(cursor: &mut Cursor<&[u8]>, size: u64) -> Result<Vec<u8>> {
+    let left = (cursor.get_ref().len() as u64).saturating_sub(cursor.position());
+    if size > left {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("tlv string of {} bytes, but only {} left", size, left),
+        ));
+    }
+    let mut value = vec![0; size as usize];
+    cursor.read_exact(&mut value)?;
+    Ok(value)
+}
+
 fn decode(cursor: &mut Cursor<&[u8]>, container: &mut Vec<TlvItem>) -> Result<()> {
     while cursor.position() < cursor.get_ref().len() as u64 {
         let fb = cursor.read_u8()?;
@@ -518,8 +534,7 @@ fn decode(cursor: &mut Cursor<&[u8]>, container: &mut Vec<TlvItem>) -> Result<()
             TYPE_UTF8_L1 => {
                 // utf8 string
                 let size = cursor.read_u8()?;
-                let mut value = vec![0; size as usize];
-                cursor.read_exact(&mut value)?;
+                let value = read_bytes(cursor, size as u64)?;
                 let str = String::from_utf8(value);
                 let typ = match str {
                     Ok(s) => TlvItemValue::String(s),
@@ -531,8 +546,7 @@ fn decode(cursor: &mut Cursor<&[u8]>, container: &mut Vec<TlvItem>) -> Result<()
             TYPE_OCTET_STRING_L1 => {
                 // octet string
                 let size = cursor.read_u8()?;
-                let mut value = vec![0; size as usize];
-                cursor.read_exact(&mut value)?;
+                let value = read_bytes(cursor, size as u64)?;
                 let item = TlvItem {
                     tag,
                     value: TlvItemValue::OctetString(value),
@@ -542,8 +556,7 @@ fn decode(cursor: &mut Cursor<&[u8]>, container: &mut Vec<TlvItem>) -> Result<()
             TYPE_OCTET_STRING_L2 => {
                 // octet string large
                 let size = cursor.read_u16::<LittleEndian>()?;
-                let mut value = vec![0; size as usize];
-                cursor.read_exact(&mut value)?;
+                let value = read_bytes(cursor, size as u64)?;
                 let item = TlvItem {
                     tag,
                     value: TlvItemValue::OctetString(value),
@@ -553,8 +566,7 @@ fn decode(cursor: &mut Cursor<&[u8]>, container: &mut Vec<TlvItem>) -> Result<()
             TYPE_OCTET_STRING_L4 => {
                 // octet string very large
                 let size = cursor.read_u32::<LittleEndian>()?;
-                let mut value = vec![0; size as usize];
-                cursor.read_exact(&mut value)?;
+                let value = read_bytes(cursor, size as u64)?;
                 let item = TlvItem {
                     tag,
                     value: TlvItemValue::OctetString(value),
@@ -564,8 +576,7 @@ fn decode(cursor: &mut Cursor<&[u8]>, container: &mut Vec<TlvItem>) -> Result<()
             TYPE_OCTET_STRING_L8 => {
                 // octet string very very xtra large
                 let size = cursor.read_u64::<LittleEndian>()?;
-                let mut value = vec![0; size as usize];
-                cursor.read_exact(&mut value)?;
+                let value = read_bytes(cursor, size)?;
                 let item = TlvItem {
                     tag,
                     value: TlvItemValue::OctetString(value),
@@ -779,7 +790,10 @@ impl TlvItemEnc {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_tlv, TlvBuffer, TlvItemEnc, TlvItemValue, TlvItemValueEnc};
+    use super::{
+        decode_tlv, TlvBuffer, TlvItemEnc, TlvItemValue, TlvItemValueEnc, TYPE_OCTET_STRING_L1,
+        TYPE_OCTET_STRING_L2, TYPE_OCTET_STRING_L4, TYPE_OCTET_STRING_L8, TYPE_UTF8_L1,
+    };
 
     #[test]
     fn test_1() {
@@ -1108,5 +1122,33 @@ mod tests {
         }
         let item = decoded.get_item(&[99]);
         assert!(item.is_none());
+    }
+
+    #[test]
+    fn test_decode_refuses_a_length_longer_than_the_data() {
+        // An anonymous octet string with an 8-byte length, as in encrypted bytes read as TLV: the
+        // length smll's server aborted on, 8843515197325361475 bytes, followed by a few bytes.
+        let mut data = vec![TYPE_OCTET_STRING_L8];
+        data.extend_from_slice(&8843515197325361475u64.to_le_bytes());
+        data.extend_from_slice(&[1, 2, 3]);
+        let err = decode_tlv(&data).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // Every length-prefixed string, one byte short of what it says.
+        let strings: [(u8, &[u8]); 5] = [
+            (TYPE_UTF8_L1, &[4]),
+            (TYPE_OCTET_STRING_L1, &[4]),
+            (TYPE_OCTET_STRING_L2, &[4, 0]),
+            (TYPE_OCTET_STRING_L4, &[4, 0, 0, 0]),
+            (TYPE_OCTET_STRING_L8, &[4, 0, 0, 0, 0, 0, 0, 0]),
+        ];
+        for (ctrl, len) in strings {
+            let mut data = vec![ctrl];
+            data.extend_from_slice(len);
+            data.extend_from_slice(&[1, 2, 3]);
+            assert!(decode_tlv(&data).is_err(), "type 0x{:x}", ctrl);
+            data.push(4);
+            assert!(decode_tlv(&data).is_ok(), "type 0x{:x}", ctrl);
+        }
     }
 }
