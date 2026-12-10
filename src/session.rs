@@ -62,10 +62,20 @@ impl Session {
     }
 
     pub fn decode_message(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let (header, rest) = messages::MessageHeader::decode(data)?;
         if self.decrypt_key.is_none() {
+            // Before PASE or CASE gives this session its keys, only unsecured messages (session 0)
+            // belong to it. Anything else is for a secure session it doesn't hold, such as a report
+            // a device still sends for a session of the controller's before it restarted, and isn't
+            // plaintext to parse.
+            if header.session_id != 0 {
+                anyhow::bail!(
+                    "message for secure session {} before this session has keys",
+                    header.session_id
+                );
+            }
             return Ok(data.to_vec());
         }
-        let (header, rest) = messages::MessageHeader::decode(data)?;
         if header.session_id != self.my_session_id {
             anyhow::bail!(
                 "session id mismatch. expected:{} got:{}",
@@ -108,5 +118,33 @@ impl Session {
 impl Default for Session {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_session_without_keys_takes_only_unsecured_messages() {
+        // A device's report on a secure session: encrypted, for session 5.
+        let mut secure = Session::new();
+        secure.session_id = 5;
+        secure.set_encrypt_key(&[7; 16]);
+        let report = secure
+            .encode_message(&[0x15, 0x13, 0x43, 0xc1, 0x58, 0x8e])
+            .unwrap();
+
+        // A session still in CASE has no keys, so the report isn't its plaintext.
+        let handshake = Session::new();
+        let err = handshake.decode_message(&report).unwrap_err();
+        assert!(err.to_string().contains("secure session 5"), "{}", err);
+
+        // Its own unsecured messages (session 0) pass through as they are.
+        let sigma2 = Session::new().encode_message(&[0x15, 0x18]).unwrap();
+        assert_eq!(handshake.decode_message(&sigma2).unwrap(), sigma2);
+
+        // And a message too short to have a header is an error, not a panic.
+        assert!(handshake.decode_message(&[0, 1]).is_err());
     }
 }
